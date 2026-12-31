@@ -18,6 +18,7 @@
 #import "DataManager.h"
 #import "TemporarySettings.h"
 #import "WakeOnLanManager.h"
+#import "RemoteWakeManager.h"
 #import "AppListResponse.h"
 #import "ServerInfoResponse.h"
 #import "StreamFrameViewController.h"
@@ -573,6 +574,15 @@ static NSMutableSet* hostList;
                 });
                 wolAlert.message = @"Successfully sent wake-up request. It may take a few moments for the PC to wake. If it never wakes up, ensure it's properly configured for Wake-on-LAN.";
             }
+            if ([RemoteWakeManager configForHost:host] != nil) {
+                NSString* wolMessage = wolAlert.message;
+                wolAlert.message = [wolMessage stringByAppendingString:@"\n\nSending remote wake request…"];
+                [RemoteWakeManager wakeHost:host completion:^(NSString* error) {
+                    NSString* result = error == nil ? @"Remote wake request sent successfully." :
+                        [NSString stringWithFormat:@"Remote wake request failed: %@", error];
+                    wolAlert.message = [NSString stringWithFormat:@"%@\n\n%@", wolMessage, result];
+                }];
+            }
             [[self activeViewController] presentViewController:wolAlert animated:YES completion:nil];
         }]];
     }
@@ -629,10 +639,14 @@ static NSMutableSet* hostList;
         }]];
     }
 #endif
+    [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Remote Wake-on-LAN" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+        [self showRemoteWakeDialogForHost:host config:[RemoteWakeManager configForHost:host] error:nil];
+    }]];
     [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Remove Host" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
         [self->_discMan removeHostFromDiscovery:host];
         DataManager* dataMan = [[DataManager alloc] init];
         [dataMan removeHost:host];
+        [RemoteWakeManager setConfig:nil forHost:host];
         @synchronized(hostList) {
             [hostList removeObject:host];
             [self updateAllHosts:[hostList allObjects]];
@@ -646,6 +660,48 @@ static NSMutableSet* hostList;
     
     longClickAlert.popoverPresentationController.sourceRect = CGRectMake(view.bounds.size.width / 2.0, view.bounds.size.height / 2.0, 1.0, 1.0); // center of the view
     [[self activeViewController] presentViewController:longClickAlert animated:YES completion:nil];
+}
+
+- (void) showRemoteWakeDialogForHost:(TemporaryHost*)host config:(RemoteWakeConfig*)config error:(NSString*)error {
+    NSString* message = error ?: @"Moonlight can send an HTTP request when waking this PC, in addition to the Wake-on-LAN packet. Leave the URL empty to disable this.";
+    UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Remote Wake-on-LAN" message:message preferredStyle:UIAlertControllerStyleAlert];
+    
+    void (^addField)(NSString*, NSString*, UIKeyboardType) = ^(NSString* placeholder, NSString* text, UIKeyboardType keyboardType) {
+        [alertController addTextFieldWithConfigurationHandler:^(UITextField* textField) {
+            textField.placeholder = placeholder;
+            textField.text = text;
+            textField.keyboardType = keyboardType;
+            textField.autocorrectionType = UITextAutocorrectionTypeNo;
+            textField.spellCheckingType = UITextSpellCheckingTypeNo;
+            textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            textField.smartDashesType = UITextSmartDashesTypeNo;
+            textField.smartQuotesType = UITextSmartQuotesTypeNo;
+            textField.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+            textField.inlinePredictionType = UITextInlinePredictionTypeNo;
+        }];
+    };
+    addField(@"URL (https://…)", config.url, UIKeyboardTypeURL);
+    addField(@"Method (POST, GET, or PUT; default POST)", config.method, UIKeyboardTypeDefault);
+    addField(@"Headers (Name: value | Name: value)", config.headers, UIKeyboardTypeDefault);
+    addField(@"Body (not sent with GET)", config.body, UIKeyboardTypeDefault);
+    
+    [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alertController addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+        RemoteWakeConfig* newConfig = [[RemoteWakeConfig alloc] init];
+        newConfig.url = [alertController.textFields[0].text trim] ?: @"";
+        newConfig.method = [[alertController.textFields[1].text trim] uppercaseString] ?: @"";
+        newConfig.headers = alertController.textFields[2].text ?: @"";
+        newConfig.body = alertController.textFields[3].text ?: @"";
+        
+        NSString* validationError = newConfig.url.length > 0 ? [newConfig validate] : nil;
+        if (validationError != nil) {
+            // Show the dialog again with what the user already entered
+            [self showRemoteWakeDialogForHost:host config:newConfig error:validationError];
+            return;
+        }
+        [RemoteWakeManager setConfig:newConfig forHost:host];
+    }]];
+    [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
 }
 
 - (void) addHostClicked {
